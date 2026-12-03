@@ -1,0 +1,74 @@
+//@version=5
+strategy("MARKET MAKER STRATEGY", overlay=true, initial_capital=10000, default_qty_type=strategy.cash, default_qty_value=10000, commission_type=strategy.commission.percent, commission_value=0.05, slippage=0, pyramiding=0, process_orders_on_close=false)
+
+// ---------------------------------------------------------------- Ichimoku / EMA
+tenkan_length        = input.int(9,   "Tenkan",           group="Ichimoku / EMA")
+kijun_length         = input.int(26,  "Kijun",            group="Ichimoku / EMA")
+senkou_span_b_length = input.int(52,  "Senkou B",         group="Ichimoku / EMA")
+displacement         = input.int(26,  "Desplazamiento",   group="Ichimoku / EMA")
+longEMA_length       = input.int(26,  "EMA",              group="Ichimoku / EMA")
+
+// ---------------------------------------------------------------- Filtros
+filter_close = input.bool(true,  "Cierre a favor de la EMA",          group="Filtros")
+filter_cloud = input.bool(true,  "Color de la nube a favor",          group="Filtros")
+slope_len    = input.int(5,      "Pendiente EMA (0 = off)", minval=0, group="Filtros")
+cooldown     = input.int(15,     "Barras mínimas entre entradas", minval=0, group="Filtros")
+htf          = input.timeframe("", "Temporalidad superior (vacío = off)", group="Filtro multi-timeframe")
+htf_kind     = input.string("EMA 50", "Tipo de filtro superior", options=["EMA 50", "Nube Ichimoku"], group="Filtro multi-timeframe")
+
+// ---------------------------------------------------------------- Salidas
+exit_mode = input.string("Porcentaje", "Tipo de TP/SL", options=["Porcentaje", "ATR"], group="Salidas")
+tp_val    = input.float(2.0, "TP (% o múltiplo ATR)", step=0.05, group="Salidas")
+sl_val    = input.float(2.0, "SL (% o múltiplo ATR)", step=0.05, group="Salidas")
+
+donchian(len) => (ta.highest(high, len) + ta.lowest(low, len)) / 2
+
+senkou_a = (donchian(tenkan_length) + donchian(kijun_length)) / 2
+senkou_b = donchian(senkou_span_b_length)
+off      = displacement - 1
+cloud_a  = senkou_a[off]
+cloud_b  = senkou_b[off]
+ema      = ta.ema(close, longEMA_length)
+atr      = ta.atr(14)
+
+touch     = ema >= math.min(cloud_a, cloud_b) and ema <= math.max(cloud_a, cloud_b)
+new_touch = touch and not touch[1]
+
+// Estado de la temporalidad superior (solo velas cerradas, sin repintado)
+htf_state() =>
+    e  = ta.ema(close, 50)
+    a  = (donchian(9) + donchian(26)) / 2
+    b  = donchian(52)
+    ca = a[25]
+    cb = b[25]
+    htf_kind == "EMA 50" ? math.sign(close - e) : close > math.max(ca, cb) ? 1 : close < math.min(ca, cb) ? -1 : 0
+htf_dir = htf == "" ? 0 : request.security(syminfo.tickerid, htf, htf_state()[1], lookahead=barmerge.lookahead_on)
+
+long_cond  = new_touch and ema > ema[1] and (not filter_close or close > ema) and (not filter_cloud or cloud_a > cloud_b) and (slope_len == 0 or ema > ema[slope_len]) and (htf == "" or htf_dir == 1)
+short_cond = new_touch and ema < ema[1] and (not filter_close or close < ema) and (not filter_cloud or cloud_a < cloud_b) and (slope_len == 0 or ema < ema[slope_len]) and (htf == "" or htf_dir == -1)
+
+var int last_entry_bar = na
+cd_ok = na(last_entry_bar) or bar_index - last_entry_bar >= cooldown
+flat  = strategy.position_size == 0
+
+var float tp_dist = na
+var float sl_dist = na
+if flat and cd_ok and (long_cond or short_cond)
+    tp_dist := exit_mode == "Porcentaje" ? close * tp_val / 100 : atr * tp_val
+    sl_dist := exit_mode == "Porcentaje" ? close * sl_val / 100 : atr * sl_val
+    last_entry_bar := bar_index
+    strategy.entry(long_cond ? "LONG" : "SHORT", long_cond ? strategy.long : strategy.short)
+
+// TP/SL anclados al precio real de entrada
+if strategy.position_size > 0
+    ep = strategy.position_avg_price
+    tp_p = exit_mode == "Porcentaje" ? ep * (1 + tp_val / 100) : ep + tp_dist
+    sl_p = exit_mode == "Porcentaje" ? ep * (1 - sl_val / 100) : ep - sl_dist
+    strategy.exit("X-L", "LONG", limit=tp_p, stop=sl_p)
+if strategy.position_size < 0
+    ep = strategy.position_avg_price
+    tp_p = exit_mode == "Porcentaje" ? ep * (1 - tp_val / 100) : ep - tp_dist
+    sl_p = exit_mode == "Porcentaje" ? ep * (1 + sl_val / 100) : ep + sl_dist
+    strategy.exit("X-S", "SHORT", limit=tp_p, stop=sl_p)
+
+plot(ema, "EMA", color.orange, 2)
