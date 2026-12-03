@@ -1,0 +1,309 @@
+//@version=6
+// Lean backtest version of FM_MTF_HTF.pine (no drawings): C2 -> CISD -> T-Spot on the chart fractal,
+// optional higher-fractal context, New York time window, weekday and news filters.
+// Mirrors backtest/fm_engine.py + backtest/scalp.py so TradingView results can be checked against them.
+strategy("PO3 Lean MTF", overlay = true, initial_capital = 10000, pyramiding = 0, commission_type = strategy.commission.percent, commission_value = 0.035, slippage = 0, process_orders_on_close = false, max_bars_back = 500)
+
+grpM     = 'Model (chart = LTF)'
+htfTf    = input.timeframe('15', 'Model HTF', group = grpM)
+entryM   = input.string('T-Spot Edge', 'Entry', options = ['CISD', 'T-Spot Edge', 'T-Spot Deep'], group = grpM)
+maxStage = input.int(3, 'Last Candle To Enter (C3-C6)', minval = 3, maxval = 6, group = grpM)
+needSmt  = input.bool(false, 'Require SMT On C2', group = grpM)
+pairSym  = input.symbol('BINANCE:ETHUSDT', 'SMT Pair', group = grpM)
+
+grpC     = 'Context (higher fractal)'
+useCtx   = input.bool(true, 'Use Context', group = grpC)
+ctxLtf   = input.timeframe('15', 'Context LTF', group = grpC)
+ctxHtf   = input.timeframe('240', 'Context HTF', group = grpC)
+ctxStage = input.int(4, 'Context Last Candle', minval = 3, maxval = 6, group = grpC)
+
+grpR     = 'Risk'
+slMode   = input.string('Context', 'Stop At C2 Extreme Of', options = ['Model', 'Context'], group = grpR)
+tpMode   = input.string('R', 'Target', options = ['R', 'Std Dev'], group = grpR)
+tpVal    = input.float(1.5, 'Target Value', minval = 0.25, step = 0.25, group = grpR)
+minStop  = input.float(0.2, 'Min Stop %', minval = 0, step = 0.05, group = grpR)
+riskPct  = input.float(1.0, 'Risk % Per Trade', minval = 0.1, step = 0.1, group = grpR)
+maxLev   = input.float(10, 'Max Leverage', minval = 1, group = grpR)
+
+grpT     = 'Time (New York)'
+winStart = input.int(570, 'Window Start (minutes after 00:00 ET)', minval = 0, maxval = 1439, group = grpT, tooltip = '570 = 09:30')
+winEnd   = input.int(960, 'Window End (minutes ET)', minval = 1, maxval = 1440, group = grpT, tooltip = '960 = 16:00')
+weekdays = input.bool(true, 'Monday-Friday Only', group = grpT)
+newsBlk  = input.bool(true, 'News Blackout 08:25-09:00 & 13:55-14:30 ET', group = grpT)
+sessExit = input.bool(false, 'Flat At Window End', group = grpT)
+maxHoldH = input.int(24, 'Max Hours In Trade', minval = 1, group = grpT)
+tradeFrom = input.time(timestamp('2022-01-01T00:00:00'), 'Trade From', group = grpT)
+
+// ---------------------------------------------------------------------------------------------
+// Core model: one C2 setup per side, same rules as the indicator (early CISD level, C2 trigger,
+// C3..C6 T-Spot boxes, XC2 death, XC4-6 invalidation on close[1], CISD confirmation).
+po3(simple string htf, bool smtB, bool smtS) =>
+    bool pc = ta.change(time(htf)) != 0
+    var float o0 = na
+    var float h0 = na
+    var float l0 = na
+    var float h1 = na
+    var float l1 = na
+    if pc
+        h1 := h0
+        l1 := l0
+        o0 := open
+        h0 := high
+        l0 := low
+    h0 := math.max(h0, high)
+    l0 := math.min(l0, low)
+    bool up = close > open
+    bool dw = close < open
+    bool eq = close == open
+
+    var float bullLvl = na
+    var int   bullIdx = na
+    var float bearLvl = na
+    var int   bearIdx = na
+    if low == l0 and low < l1
+        if (dw or eq) and (up[1] or eq[1]) and not (eq and eq[1])
+            bullLvl := open
+            bullIdx := bar_index
+        else
+            for i = 2 to 10
+                if low[i] < low
+                    break
+                if (up[i] or eq[i]) and dw[i - 1]
+                    b = i - 1
+                    bullLvl := open[b]
+                    bullIdx := bar_index - b
+                    for j = b to 0
+                        if open[j] > bullLvl and dw[j]
+                            bullLvl := open[j]
+                            bullIdx := bar_index - j
+                    if bullLvl < open
+                        bullLvl := close > open ? high : open
+                        bullIdx := bar_index
+                    break
+    if high == h0 and high > h1
+        if (up or eq) and (dw[1] or eq[1]) and not (eq and eq[1])
+            bearLvl := open
+            bearIdx := bar_index
+        else
+            for i = 2 to 10
+                if high[i] > high
+                    break
+                if (dw[i] or eq[i]) and up[i - 1]
+                    b = i - 1
+                    bearLvl := open[b]
+                    bearIdx := bar_index - b
+                    for j = b to 0
+                        if open[j] < bearLvl and up[j]
+                            bearLvl := open[j]
+                            bearIdx := bar_index - j
+                    if bearLvl > open
+                        bearLvl := close < open ? low : open
+                        bearIdx := bar_index
+                    break
+    var bool bullRec = false
+    var bool bearRec = false
+    if not na(bullIdx) and bullIdx != bullIdx[1]
+        bullRec := false
+    if not na(bullLvl) and not bullRec and close > bullLvl
+        bullRec := true
+    if not na(bearIdx) and bearIdx != bearIdx[1]
+        bearRec := false
+    if not na(bearLvl) and not bearRec and close < bearLvl
+        bearRec := true
+
+    // HTF candles: cur = forming, c2 = last closed, c1 = the one before
+    var float curO = na
+    var float curH = na
+    var float curL = na
+    var float curC = na
+    var float c2O = na
+    var float c2H = na
+    var float c2L = na
+    var float c2C = na
+    var float c1H = na
+    var float c1L = na
+    if pc
+        c1H := c2H
+        c1L := c2L
+        c2O := curO
+        c2H := curH
+        c2L := curL
+        c2C := curC
+        curO := open
+        curH := high
+        curL := low
+    else
+        curH := math.max(curH, high)
+        curL := math.min(curL, low)
+    curC := close
+    bool trigB = pc and not na(c1L) and c2L < c1L and c2C > c1L
+    bool trigS = pc and not na(c1H) and c2H > c1H and c2C < c1H
+    float mid  = (c2H + c2L) / 2
+    var float boxTop = na
+    var float boxBot = na
+    if pc
+        boxTop := math.max(open, mid)
+        boxBot := math.min(open, mid)
+
+    var bool  bA = false
+    var float bX = na
+    var float bL = na
+    var bool  bC = false
+    var int   bS = 0
+    var bool  bI = false
+    var int   bId = na
+    var bool  bSmt = false
+    var bool  sA = false
+    var float sX = na
+    var float sL = na
+    var bool  sC = false
+    var int   sS = 0
+    var bool  sI = false
+    var int   sId = na
+    var bool  sSmt = false
+    if trigB
+        bA := true
+        bX := c2L
+        bL := bullLvl[1]
+        bC := bullRec[1] and not na(bullLvl[1])
+        bS := 3
+        bI := false
+        bId := bar_index
+        bSmt := smtB
+    else if pc and bA
+        if bS == 3 or (not bI and bS < 6)
+            bS += 1
+            bI := false
+        else
+            bA := false
+    if trigS
+        sA := true
+        sX := c2H
+        sL := bearLvl[1]
+        sC := bearRec[1] and not na(bearLvl[1])
+        sS := 3
+        sI := false
+        sId := bar_index
+        sSmt := smtS
+    else if pc and sA
+        if sS == 3 or (not sI and sS < 6)
+            sS += 1
+            sI := false
+        else
+            sA := false
+    bool bNow = false
+    bool sNow = false
+    if bA
+        if low < bX
+            bA := false
+        else
+            if bS >= 4 and not bI and close[1] < boxBot
+                bI := true
+            if not bC and not na(bL) and close > bL
+                bC := true
+                bNow := true
+    if sA
+        if high > sX
+            sA := false
+        else
+            if sS >= 4 and not sI and close[1] > boxTop
+                sI := true
+            if not sC and not na(sL) and close < sL
+                sC := true
+                sNow := true
+    [bA, bC, bNow or (trigB and bC), bS, bI, bX, bL, bId, bSmt, sA, sC, sNow or (trigS and sC), sS, sI, sX, sL, sId, sSmt, boxTop, boxBot]
+
+// Context, one closed context-LTF bar behind (no repainting)
+ctxCore() =>
+    [a, c, n, s, i, x, l, id, sm, a2, c2, n2, s2, i2, x2, l2, id2, sm2, t, b] = po3(ctxHtf, false, false)
+    [a[1], c[1], s[1], i[1], x[1], l[1], a2[1], c2[1], s2[1], i2[1], x2[1], l2[1]]
+
+[cbA, cbC, cbS, cbI, cbX, cbL, csA, csC, csS, csI, csX, csL] = request.security(syminfo.tickerid, ctxLtf, ctxCore(), lookahead = barmerge.lookahead_on)
+bool ctxBull = not useCtx or (cbA and cbC and cbS <= ctxStage and not cbI)
+bool ctxBear = not useCtx or (csA and csC and csS <= ctxStage and not csI)
+
+// SMT for the model fractal: pair did not take its own C1 extreme while the chart did
+[pH1, pL1, pH2, pL2] = request.security(pairSym, htfTf, [high[1], low[1], high[2], low[2]], lookahead = barmerge.lookahead_on)
+[bA, bC, bNow, bS, bI, bX, bL, bId, bSmt, sA, sC, sNow, sS, sI, sX, sL, sId, sSmt, boxTop, boxBot] = po3(htfTf, pL1 >= pL2, pH1 <= pH2)
+
+// ---------------------------------------------------------------------------------------------
+etMin  = hour(time, 'America/New_York') * 60 + minute(time, 'America/New_York')
+etDow  = dayofweek(time, 'America/New_York')
+inWin  = etMin >= winStart and etMin < winEnd
+dayOk  = not weekdays or (etDow != dayofweek.saturday and etDow != dayofweek.sunday)
+newsOk = not newsBlk or not ((etMin >= 505 and etMin < 540) or (etMin >= 835 and etMin < 870))
+timeOk = inWin and dayOk and newsOk and time >= tradeFrom
+
+var int   lastB  = na
+var int   lastS  = na
+var float tSl    = na
+var float tTp    = na
+var int   tBar   = na
+
+plan(bool isBull, float px) =>
+    d    = isBull ? 1 : -1
+    ext  = slMode == 'Context' and useCtx ? (isBull ? cbX : csX) : (isBull ? bX : sX)
+    lvl  = slMode == 'Context' and useCtx ? (isBull ? cbL : csL) : (isBull ? bL : sL)
+    risk = (px - ext) * d
+    tp   = tpMode == 'R' ? px + d * risk * tpVal : lvl + (lvl - ext) * tpVal
+    ok   = risk > 0 and risk / px * 100 >= minStop and (tp - px) * d > 0.5 * risk
+    qty  = ok ? math.min(strategy.equity * riskPct / 100 / risk, strategy.equity * maxLev / px) : 0.0
+    [ok, ext, tp, qty]
+
+flat = strategy.position_size == 0
+if flat
+    // longs
+    bool bAlive = bA and bS <= maxStage and not bI and ctxBull and timeOk and (not needSmt or bSmt) and (na(lastB) or bId != lastB)
+    if entryM == 'CISD'
+        if bAlive and bNow
+            [ok, sl, tp, q] = plan(true, close)
+            if ok
+                strategy.entry('L', strategy.long, qty = q)
+                lastB := bId
+    else
+        float px = entryM == 'T-Spot Edge' ? boxTop : boxBot
+        [ok, sl, tp, q] = plan(true, px)
+        if bAlive and bC and ok and px < close
+            strategy.entry('L', strategy.long, qty = q, limit = px)
+        else
+            strategy.cancel('L')
+    // shorts
+    bool sAlive = sA and sS <= maxStage and not sI and ctxBear and timeOk and (not needSmt or sSmt) and (na(lastS) or sId != lastS)
+    if entryM == 'CISD'
+        if sAlive and sNow
+            [ok, sl, tp, q] = plan(false, close)
+            if ok
+                strategy.entry('S', strategy.short, qty = q)
+                lastS := sId
+    else
+        float px = entryM == 'T-Spot Edge' ? boxBot : boxTop
+        [ok, sl, tp, q] = plan(false, px)
+        if sAlive and sC and ok and px > close
+            strategy.entry('S', strategy.short, qty = q, limit = px)
+        else
+            strategy.cancel('S')
+
+// lock stop/target on the fill bar
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    bool isL = strategy.position_size > 0
+    strategy.cancel(isL ? 'S' : 'L')
+    if isL
+        lastB := bId
+    else
+        lastS := sId
+    [ok, sl, tp, q] = plan(isL, strategy.position_avg_price)
+    tSl  := sl
+    tTp  := tp
+    tBar := bar_index
+
+if strategy.position_size > 0
+    strategy.exit('LX', 'L', stop = tSl, limit = tTp)
+if strategy.position_size < 0
+    strategy.exit('SX', 'S', stop = tSl, limit = tTp)
+if strategy.position_size != 0
+    heldMin = (time - strategy.opentrades.entry_time(0)) / 60000
+    if (sessExit and not inWin) or heldMin >= maxHoldH * 60
+        strategy.close_all(comment = 'Time')
+
+plot(strategy.position_size != 0 ? tSl : na, 'Stop', color.red, style = plot.style_linebr)
+plot(strategy.position_size != 0 ? tTp : na, 'Target', color.green, style = plot.style_linebr)

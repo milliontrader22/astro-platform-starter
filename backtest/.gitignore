@@ -2,3 +2,5 @@ data/
 sweep_*.csv
 __pycache__/
 ladder_*.csv
+hf_search.csv
+hf_search.log
