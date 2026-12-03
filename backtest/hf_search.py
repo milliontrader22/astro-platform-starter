@@ -72,7 +72,7 @@ def evaluate(args):
         parts.append(np.rec.fromarrays([G["t"][eb[keep]], tr.r[keep]], names="t,r"))
     if not parts:
         return None
-    a = np.concatenate(parts)
+    a = np.concatenate(parts).view(np.recarray)
     if len(a) < 500:
         return None
     oos = a.t >= SC.SPLIT
@@ -106,7 +106,7 @@ def main():
                                   [0.0, 0.001, 0.002, 0.003, 0.005], [False, True]))
     params = [(e, s, tm, tv, ms, smt) for e, s, (tm, tv), ms, smt in grid]
     keys = [(h, *p) for h in MODELS for p in params]
-    G["T"] = dict(pmap(model_trades, keys))
+    G["T"] = N.cached("hf_trades", lambda: dict(pmap(model_trades, keys)))
     print("model runs:", len(keys), flush=True)
     G["ctxmask"] = {}
     for k, tr in G["T"].items():
