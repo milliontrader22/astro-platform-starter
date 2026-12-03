@@ -1,0 +1,95 @@
+//@version=6
+// EMA Banda v3 — versión estrategia para el Probador de estrategias de TradingView.
+// Misma lógica que el indicador v3. Riesgo fijo por operación (riskUsd) para que
+// el beneficio neto / riskUsd = resultado en R.
+strategy("EMA Banda v3 (estrategia)", overlay = true, process_orders_on_close = true, pyramiding = 0,
+     initial_capital = 1000000, commission_type = strategy.commission.percent, commission_value = 0.06, slippage = 0)
+
+fastLen   = input.int(8,  "EMA rápida")
+slowLen   = input.int(55, "EMA lenta")
+atrLen    = input.int(14, "ATR")
+modeIn    = input.string("Auto", "Lógica", options = ["Auto", "Tendencia", "Reversión"])
+dirIn     = input.string("Solo cortos", "Dirección", options = ["Ambas", "Solo largos", "Solo cortos"])
+tz        = input.string("UTC", "Zona horaria")
+trendPat  = input.string("Envolvente o pin bar", "Patrón tendencia", options = ["Solo envolvente", "Envolvente o pin bar"])
+slopeBars = input.int(5, "Pendiente EMA lenta (velas)", minval = 1)
+maxChase  = input.float(1.5, "Máx. distancia cierre-banda (ATR)")
+revPat    = input.string("Envolvente o pin bar", "Patrón reversión", options = ["Envolvente o pin bar", "Solo envolvente", "Solo pin bar"])
+stretch   = input.float(2.0, "Estiramiento reversión (ATR)")
+engBody   = input.float(0.5, "Envolvente: cuerpo mínimo (ATR)")
+pinWick   = input.float(60, "Pin bar: mecha mínima (%)") / 100
+pinOpp    = input.float(20, "Pin bar: mecha contraria máx (%)") / 100
+slBuf     = input.float(0.1, "Margen SL (ATR)")
+minSl     = input.float(3.0, "SL mínimo (ATR)")
+maxSl     = input.float(3.0, "SL máximo (ATR)")
+rr        = input.float(4.0, "RR")
+atrPctMin = input.float(0.1, "ATR mínimo (%)")
+atrPctMax = input.float(1.0, "ATR máximo (%)")
+giantAtr  = input.float(100, "Descartar velas mayores de (ATR)")
+minGap    = input.int(0, "Velas mínimas entre señales")
+feeInPct  = input.float(0.06, "Comisión entrada (%)")
+feeOutPct = input.float(0.06, "Comisión salida (%)")
+maxFeeR   = input.float(0.2, "Coste máx. comisión (R)")
+useHtf    = input.bool(true, "Filtro multi-timeframe")
+htfTf     = input.timeframe("60", "Marco superior")
+riskUsd   = input.float(100, "Riesgo por operación ($)")
+fromDate  = input.time(timestamp("01 Jan 2024 00:00 +0000"), "Desde")
+
+feeIn = feeInPct / 100
+feeOut = feeOutPct / 100
+emaF = ta.ema(close, fastLen)
+emaS = ta.ema(close, slowLen)
+atr  = ta.atr(atrLen)
+top  = math.max(emaF, emaS)
+bot  = math.min(emaF, emaS)
+bull = emaF > emaS
+// Sesgo del marco superior: última vela HTF cerrada (sin repintar).
+htfBias = request.security(syminfo.tickerid, htfTf, (ta.ema(close, 9) > ta.ema(close, 21) ? 1 : -1)[1], lookahead = barmerge.lookahead_on)
+
+dow = dayofweek(time, tz)
+useTrend = modeIn == "Tendencia" or (modeIn == "Auto" and dow != dayofweek.saturday and dow != dayofweek.sunday)
+
+body = math.abs(close - open)
+rng = high - low
+lowWick = math.min(open, close) - low
+upWick = high - math.max(open, close)
+bullEng = close > open and close[1] < open[1] and close >= open[1] and open <= close[1] and body >= engBody * atr
+bearEng = close < open and close[1] > open[1] and close <= open[1] and open >= close[1] and body >= engBody * atr
+bullPin = rng > 0 and lowWick >= pinWick * rng and upWick <= pinOpp * rng
+bearPin = rng > 0 and upWick >= pinWick * rng and lowWick <= pinOpp * rng
+trendPatL = trendPat == "Solo envolvente" ? bullEng : (bullEng or bullPin)
+trendPatS = trendPat == "Solo envolvente" ? bearEng : (bearEng or bearPin)
+revPatL = revPat == "Solo envolvente" ? bullEng : revPat == "Solo pin bar" ? bullPin : (bullEng or bullPin)
+revPatS = revPat == "Solo envolvente" ? bearEng : revPat == "Solo pin bar" ? bearPin : (bearEng or bearPin)
+
+trendL = bull and close > top and (low[1] <= top[1] or open <= top) and emaS > emaS[slopeBars] and close - top <= maxChase * atr and trendPatL
+trendS = not bull and close < bot and (high[1] >= bot[1] or open >= bot) and emaS < emaS[slopeBars] and bot - close <= maxChase * atr and trendPatS
+revL = low <= bot - stretch * atr and revPatL
+revS = high >= top + stretch * atr and revPatS
+rawL = (useTrend ? trendL : revL) and dirIn != "Solo cortos" and (not useHtf or htfBias == 1)
+rawS = (useTrend ? trendS : revS) and dirIn != "Solo largos" and (not useHtf or htfBias == -1)
+
+atrPct = atr / close * 100
+var int lastSigBar = -100000
+filtersOk = time >= fromDate and atrPct >= atrPctMin and atrPct <= atrPctMax and rng <= giantAtr * atr and bar_index - lastSigBar > minGap
+flat = strategy.position_size == 0
+sigDir = flat and filtersOk and rawL and not rawS ? 1 : flat and filtersOk and rawS and not rawL ? -1 : 0
+
+if sigDir != 0
+    entry = close
+    slRaw = sigDir == 1 ? low - slBuf * atr : high + slBuf * atr
+    dist = math.max(math.abs(entry - slRaw), minSl * atr)
+    sl = entry - sigDir * dist
+    tp = entry + sigDir * dist * rr
+    if dist <= maxSl * atr and (entry * feeIn + sl * feeOut) / dist <= maxFeeR
+        qty = riskUsd / dist
+        lastSigBar := bar_index
+        if sigDir == 1
+            strategy.entry("L", strategy.long, qty)
+            strategy.exit("xL", "L", stop = sl, limit = tp)
+        else
+            strategy.entry("S", strategy.short, qty)
+            strategy.exit("xS", "S", stop = sl, limit = tp)
+
+plot(emaF, "EMA rápida", color.teal)
+plot(emaS, "EMA lenta", color.orange)

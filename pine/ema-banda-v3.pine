@@ -1,0 +1,330 @@
+//@version=6
+// EMA Banda v3
+// Banda entre EMA rápida y lenta, con lógica de tendencia (ruptura) entre semana
+// y de reversión (rango) el fin de semana. Distancias en múltiplos de ATR.
+// Novedades v3 (resultado del backtest 2024-2026 en 27 perpetuos, 15m):
+//   solo cortos, SL fijo de 3 ATR, RR 1:4, filtro de comisión 0,2 R y filtro
+//   multi-timeframe (sesgo EMA 9/21 de la última vela de 1h cerrada).
+//   Pensado para 15m y para usarse en una cesta de monedas (ver pine/README.md).
+//
+// Alertas: crear la alerta con «Cualquier llamada a la función alert()»
+// y frecuencia «Una vez por cierre de barra».
+indicator("EMA Banda v3", overlay = true, max_labels_count = 500, max_boxes_count = 500)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+const string G_BASE = "Banda y ATR"
+fastLen   = input.int(8,  "EMA rápida", minval = 1, group = G_BASE)
+slowLen   = input.int(55, "EMA lenta",  minval = 1, group = G_BASE)
+atrLen    = input.int(14, "ATR",        minval = 1, group = G_BASE)
+
+const string G_MODE = "Modo"
+modeIn    = input.string("Auto", "Lógica", options = ["Auto", "Tendencia", "Reversión"], group = G_MODE,
+             tooltip = "Auto: tendencia de lunes a viernes y reversión el fin de semana.")
+tz        = input.string("UTC", "Zona horaria (días, sesión y reinicio diario)", group = G_MODE)
+dirIn     = input.string("Solo cortos", "Dirección", options = ["Ambas", "Solo largos", "Solo cortos"], group = G_MODE,
+             tooltip = "En el backtest 2024-2026 los largos perdían en casi todas las monedas; los cortos ganaban.")
+
+const string G_HTF = "Multi-timeframe"
+useHtf    = input.bool(true, "Filtrar por tendencia del marco superior", group = G_HTF,
+             tooltip = "Largos solo si EMA rápida > EMA lenta en la última vela cerrada del marco superior; cortos solo si está por debajo.")
+htfTf     = input.timeframe("60", "Marco superior", group = G_HTF)
+htfFast   = input.int(9, "EMA rápida HTF", minval = 1, group = G_HTF)
+htfSlow   = input.int(21, "EMA lenta HTF", minval = 1, group = G_HTF)
+
+const string G_TREND = "Tendencia (ruptura)"
+trendPat  = input.string("Envolvente o pin bar", "Patrón", options = ["Solo envolvente", "Envolvente o pin bar"], group = G_TREND)
+slopeBars = input.int(5, "Pendiente EMA lenta (velas)", minval = 1, group = G_TREND)
+maxChase  = input.float(1.5, "Máx. distancia cierre-banda (ATR)", minval = 0, step = 0.1, group = G_TREND)
+
+const string G_REV = "Reversión (rango)"
+revPat    = input.string("Envolvente o pin bar", "Patrón", options = ["Envolvente o pin bar", "Solo envolvente", "Solo pin bar"], group = G_REV)
+stretch   = input.float(2.0, "Estiramiento mínimo fuera de la banda (ATR)", minval = 0, step = 0.1, group = G_REV)
+
+const string G_PAT = "Patrones de vela"
+engBody   = input.float(0.5, "Envolvente: cuerpo mínimo (ATR)", minval = 0, step = 0.05, group = G_PAT)
+pinWick   = input.float(60, "Pin bar: mecha de rechazo mínima (% de la vela)", minval = 0, maxval = 100, group = G_PAT) / 100
+pinOpp    = input.float(20, "Pin bar: mecha contraria máxima (% de la vela)", minval = 0, maxval = 100, group = G_PAT) / 100
+
+const string G_RISK = "SL / TP"
+slBuf     = input.float(0.1, "Margen del SL tras la vela (ATR)", minval = 0, step = 0.05, group = G_RISK)
+minSl     = input.float(3.0, "SL mínimo (ATR)", minval = 0, step = 0.1, group = G_RISK)
+maxSl     = input.float(3.0, "SL máximo (ATR) - si lo supera se descarta", minval = 0, step = 0.1, group = G_RISK)
+rr        = input.float(4.0, "RR (TP = SL × RR)", minval = 0.1, step = 0.1, group = G_RISK)
+
+const string G_FILT = "Filtros"
+atrPctMin = input.float(0.1, "ATR mínimo (% del precio)", minval = 0, step = 0.01, group = G_FILT)
+atrPctMax = input.float(1.0,  "ATR máximo (% del precio)", minval = 0, step = 0.01, group = G_FILT)
+giantAtr  = input.float(100,  "Descartar velas mayores de (ATR)", minval = 0, step = 0.1, group = G_FILT)
+minGap    = input.int(0, "Velas mínimas entre señales", minval = 0, group = G_FILT)
+useSess   = input.bool(false, "Filtrar por horario", inline = "ses", group = G_FILT)
+sessStr   = input.session("0800-2000", "", inline = "ses", group = G_FILT)
+useDays   = input.bool(false, "Filtrar por días", group = G_FILT)
+dMon      = input.bool(true, "L", inline = "d", group = G_FILT)
+dTue      = input.bool(true, "M", inline = "d", group = G_FILT)
+dWed      = input.bool(true, "X", inline = "d", group = G_FILT)
+dThu      = input.bool(true, "J", inline = "d", group = G_FILT)
+dFri      = input.bool(true, "V", inline = "d", group = G_FILT)
+dSat      = input.bool(true, "S", inline = "d", group = G_FILT)
+dSun      = input.bool(true, "D", inline = "d", group = G_FILT)
+
+const string G_FEE = "Comisiones (LBank)"
+feeInPct  = input.float(0.06, "Comisión entrada (%)", minval = 0, step = 0.01, group = G_FEE)
+feeOutPct = input.float(0.06, "Comisión salida (%)",  minval = 0, step = 0.01, group = G_FEE)
+useFeeF   = input.bool(true, "Filtro de comisión", group = G_FEE)
+maxFeeR   = input.float(0.2, "Coste máx. entrada + salida por SL (R)", minval = 0, step = 0.05, group = G_FEE)
+
+const string G_ACC = "Cuenta"
+capital   = input.float(500, "Capital ($)", minval = 0, group = G_ACC)
+riskPct   = input.float(0.1, "Riesgo por operación (%)", minval = 0, step = 0.05, group = G_ACC,
+             tooltip = "En el backtest la cesta de 27 monedas tuvo un drawdown máximo de ~345 R: con 0,1 % por operación ≈ 35 %.")
+
+const string G_STATS = "Estadísticas"
+dateMode  = input.string("Ninguno", "Filtro de fecha", options = ["Ninguno", "Fecha", "Rango"], group = G_STATS)
+dateFrom  = input.time(timestamp("01 Oct 2026 00:00 +0000"), "Fecha / Desde", group = G_STATS)
+dateTo    = input.time(timestamp("31 Oct 2026 00:00 +0000"), "Hasta (rango)", group = G_STATS)
+tblPos    = input.string("Arriba derecha", "Posición tabla", options = ["Arriba derecha", "Arriba izquierda", "Abajo derecha", "Abajo izquierda"], group = G_STATS)
+
+const string G_AL = "Alertas"
+alertJson = input.bool(false, "Enviar alerta en JSON (webhook n8n)", group = G_AL)
+
+// ───────────────────────────── Tipos ─────────────────────────────
+type Trade
+    int    dir
+    float  entry
+    float  sl
+    float  tp
+    float  dist
+    int    entryBar
+    string mode
+    box    tpBox
+    box    slBox
+
+type Stats
+    int   longs  = 0
+    int   shorts = 0
+    int   wins   = 0
+    int   losses = 0
+    float netR   = 0.0
+
+method add(Stats s, int dir, bool win, float r) =>
+    if dir == 1
+        s.longs := s.longs + 1
+    else
+        s.shorts := s.shorts + 1
+    if win
+        s.wins := s.wins + 1
+    else
+        s.losses := s.losses + 1
+    s.netR := s.netR + r
+
+// ───────────────────────────── Cálculos base ─────────────────────────────
+feeIn   = feeInPct / 100
+feeOut  = feeOutPct / 100
+riskUsd = capital * riskPct / 100
+
+emaF = ta.ema(close, fastLen)
+emaS = ta.ema(close, slowLen)
+atr  = ta.atr(atrLen)
+top  = math.max(emaF, emaS)
+bot  = math.min(emaF, emaS)
+bull = emaF > emaS
+
+pF = plot(emaF, "EMA rápida", color = color.new(color.teal, 0))
+pS = plot(emaS, "EMA lenta",  color = color.new(color.orange, 0))
+fill(pF, pS, color = bull ? color.new(color.green, 80) : color.new(color.red, 80), title = "Banda")
+
+f_dayKey(int t) => year(t, tz) * 10000 + month(t, tz) * 100 + dayofmonth(t, tz)
+
+dow       = dayofweek(time, tz)
+isWeekend = dow == dayofweek.saturday or dow == dayofweek.sunday
+useTrend  = modeIn == "Tendencia" or (modeIn == "Auto" and not isWeekend)
+modeName  = useTrend ? "Tendencia" : "Reversión"
+
+// ───────────────────────────── Patrones ─────────────────────────────
+body    = math.abs(close - open)
+rng     = high - low
+lowWick = math.min(open, close) - low
+upWick  = high - math.max(open, close)
+
+bullEng = close > open and close[1] < open[1] and close >= open[1] and open <= close[1] and body >= engBody * atr
+bearEng = close < open and close[1] > open[1] and close <= open[1] and open >= close[1] and body >= engBody * atr
+bullPin = rng > 0 and lowWick >= pinWick * rng and upWick <= pinOpp * rng
+bearPin = rng > 0 and upWick >= pinWick * rng and lowWick <= pinOpp * rng
+
+trendPatL = trendPat == "Solo envolvente" ? bullEng : (bullEng or bullPin)
+trendPatS = trendPat == "Solo envolvente" ? bearEng : (bearEng or bearPin)
+revPatL   = revPat == "Solo envolvente" ? bullEng : revPat == "Solo pin bar" ? bullPin : (bullEng or bullPin)
+revPatS   = revPat == "Solo envolvente" ? bearEng : revPat == "Solo pin bar" ? bearPin : (bearEng or bearPin)
+
+// ───────────────────────────── Señales brutas ─────────────────────────────
+// Tendencia: cierre fuera de la banda tras haber estado dentro / haberla tocado,
+// pendiente de la EMA lenta a favor y sin perseguir (máx. maxChase ATR).
+trendL = bull and close > top and (low[1] <= top[1] or open <= top) and emaS > emaS[slopeBars] and close - top <= maxChase * atr and trendPatL
+trendS = not bull and close < bot and (high[1] >= bot[1] or open >= bot) and emaS < emaS[slopeBars] and bot - close <= maxChase * atr and trendPatS
+// Reversión: precio estirado al menos `stretch` ATR fuera de la banda + vela de rechazo.
+revL = low <= bot - stretch * atr and revPatL
+revS = high >= top + stretch * atr and revPatS
+
+// Sesgo del marco superior: última vela HTF cerrada (sin repintar).
+htfBias = request.security(syminfo.tickerid, htfTf, (ta.ema(close, htfFast) > ta.ema(close, htfSlow) ? 1 : -1)[1], lookahead = barmerge.lookahead_on)
+
+rawL = (useTrend ? trendL : revL) and dirIn != "Solo cortos" and (not useHtf or htfBias == 1)
+rawS = (useTrend ? trendS : revS) and dirIn != "Solo largos" and (not useHtf or htfBias == -1)
+
+// ───────────────────────────── Filtros ─────────────────────────────
+atrPct  = atr / close * 100
+volOk   = atrPct >= atrPctMin and atrPct <= atrPctMax
+giantOk = rng <= giantAtr * atr
+sessOk  = not useSess or not na(time(timeframe.period, sessStr, tz))
+dayOk   = not useDays or (dow == dayofweek.monday and dMon) or (dow == dayofweek.tuesday and dTue) or (dow == dayofweek.wednesday and dWed) or (dow == dayofweek.thursday and dThu) or (dow == dayofweek.friday and dFri) or (dow == dayofweek.saturday and dSat) or (dow == dayofweek.sunday and dSun)
+
+f_levels(int dir) =>
+    entry = close
+    slRaw = dir == 1 ? low - slBuf * atr : high + slBuf * atr
+    dist  = math.max(math.abs(entry - slRaw), minSl * atr)
+    sl    = entry - dir * dist
+    tp    = entry + dir * dist * rr
+    [entry, sl, tp, dist]
+
+// Coste de comisiones (en $) de entrar y salir a `exitPx` arriesgando riskUsd.
+f_feeUsd(float entry, float exitPx, float dist) => riskUsd / dist * (entry * feeIn + exitPx * feeOut)
+
+// ───────────────────────────── Estado ─────────────────────────────
+var Trade cur        = na
+var int   lastSigBar = -100000
+var Stats stAll      = Stats.new()
+var Stats stToday    = Stats.new()
+var Stats stDate     = Stats.new()
+
+dayKey = f_dayKey(time)
+if dayKey != dayKey[1]
+    stToday := Stats.new()
+
+inDateFilter(int t) =>
+    k = f_dayKey(t)
+    dateMode == "Fecha" ? k == f_dayKey(dateFrom) : dateMode == "Rango" ? k >= f_dayKey(dateFrom) and k <= f_dayKey(dateTo) : false
+
+// ───────────────────────────── Gestión de la operación ─────────────────────────────
+// Se vigila desde la vela siguiente a la entrada.
+if not na(cur)
+    if bar_index > cur.entryBar
+        hitSL = cur.dir == 1 ? low <= cur.sl : high >= cur.sl
+        hitTP = cur.dir == 1 ? high >= cur.tp : low <= cur.tp
+        box.set_right(cur.tpBox, bar_index)
+        box.set_right(cur.slBox, bar_index)
+        if hitSL or hitTP
+            // Si la vela toca los dos, cuenta como SL (conservador).
+            win    = hitTP and not hitSL
+            exitPx = win ? cur.tp : cur.sl
+            grossR = cur.dir * (exitPx - cur.entry) / cur.dist
+            feeR   = (cur.entry * feeIn + exitPx * feeOut) / cur.dist
+            netR   = grossR - feeR
+            stAll.add(cur.dir, win, netR)
+            stToday.add(cur.dir, win, netR)
+            if inDateFilter(time)
+                stDate.add(cur.dir, win, netR)
+            label.new(bar_index, high, win ? "✓" : "✗", yloc = yloc.abovebar, style = label.style_none,
+                 textcolor = win ? color.green : color.red, size = size.large,
+                 tooltip = str.format("{0} | neto {1} R ({2} $)", win ? "TP" : "SL", str.tostring(netR, "#.##"), str.tostring(netR * riskUsd, "#.##")))
+            cur := na
+
+// ───────────────────────────── Nueva señal ─────────────────────────────
+baseOk = barstate.isconfirmed and na(cur) and not na(atr) and bar_index - lastSigBar > minGap and volOk and giantOk and sessOk and dayOk
+sigDir = baseOk and rawL and not rawS ? 1 : baseOk and rawS and not rawL ? -1 : 0
+
+if sigDir != 0
+    [entry, sl, tp, dist] = f_levels(sigDir)
+    feeRSl = (entry * feeIn + sl * feeOut) / dist
+    if dist <= maxSl * atr and (not useFeeF or feeRSl <= maxFeeR)
+        isL    = sigDir == 1
+        side   = isL ? "LONG" : "SHORT"
+        feeUsd = f_feeUsd(entry, sl, dist)
+        tpB = box.new(bar_index, math.max(tp, entry), bar_index + 1, math.min(tp, entry),
+             border_color = color.new(color.green, 40), bgcolor = color.new(color.green, 80))
+        slB = box.new(bar_index, math.max(sl, entry), bar_index + 1, math.min(sl, entry),
+             border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 80))
+        cur := Trade.new(sigDir, entry, sl, tp, dist, bar_index, modeName, tpB, slB)
+        lastSigBar := bar_index
+
+        lblTxt = str.format("{0}\nE: {1}\nTP: {2}\nSL: {3}", side, str.tostring(entry, format.mintick), str.tostring(tp, format.mintick), str.tostring(sl, format.mintick))
+        lblTip = str.format("Modo: {0}\nRiesgo: {1} $\nComisión si salta el SL: {2} $ ({3} R)", modeName, str.tostring(riskUsd, "#.##"), str.tostring(feeUsd, "#.##"), str.tostring(feeRSl, "#.##"))
+        label.new(bar_index, isL ? low : high, lblTxt, yloc = isL ? yloc.belowbar : yloc.abovebar,
+             style = isL ? label.style_label_up : label.style_label_down,
+             color = isL ? color.new(color.green, 10) : color.new(color.red, 10), textcolor = color.white,
+             size = size.small, tooltip = lblTip)
+
+        slPct  = (sl - entry) / entry * 100
+        tpPct  = (tp - entry) / entry * 100
+        rrStr  = "1:" + str.tostring(rr, "#.##")
+        sym    = syminfo.ticker
+        entS   = str.tostring(entry, format.mintick)
+        slS    = str.tostring(sl, format.mintick)
+        tpS    = str.tostring(tp, format.mintick)
+        slPS   = str.tostring(slPct, "#.##")
+        tpPS   = str.tostring(tpPct, "#.##")
+        msg = alertJson ?
+             '{"symbol":"' + sym + '","side":"' + side + '","entry":' + entS + ',"sl":' + slS + ',"sl_pct":' + slPS +
+             ',"tp1":' + tpS + ',"tp1_pct":' + tpPS + ',"mode":"' + modeName + '","rr":"' + rrStr + '","timeframe":"' + timeframe.period + '"}' :
+             sym + " | " + side + "\nEntrada: " + entS + "\nStop Loss: " + slS + " (" + (slPct > 0 ? "+" : "") + slPS + "%)" +
+             "\nTP1: " + tpS + " (" + (tpPct > 0 ? "+" : "") + tpPS + "%)\nModo: " + modeName + "\nRR: " + rrStr
+        alert(msg, alert.freq_once_per_bar_close)
+
+// ───────────────────────────── Tabla ─────────────────────────────
+f_session(int t) =>
+    h = hour(t, "UTC")
+    h < 7 ? "Asia" : h < 12 ? "Londres" : h < 16 ? "Londres/NY" : h < 21 ? "Nueva York" : "Cierre"
+
+f_dur(int ms) =>
+    m = math.max(ms, 0) / 60000
+    str.tostring(math.floor(m / 60)) + "h " + str.tostring(math.floor(m % 60)) + "m"
+
+posT = tblPos == "Arriba derecha" ? position.top_right : tblPos == "Arriba izquierda" ? position.top_left : tblPos == "Abajo derecha" ? position.bottom_right : position.bottom_left
+var table tbl = na
+
+f_row(table t, int row, string name, Stats s) =>
+    total = s.wins + s.losses
+    wr    = total > 0 ? str.tostring(100.0 * s.wins / total, "#.#") + "%" : "—"
+    bg    = s.netR > 0 ? color.new(color.green, 60) : s.netR < 0 ? color.new(color.red, 60) : color.new(color.gray, 80)
+    table.cell(t, 0, row, name, text_color = color.white, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, row, str.tostring(s.longs) + "/" + str.tostring(s.shorts), text_color = color.white, bgcolor = bg, text_size = size.small)
+    table.cell(t, 2, row, wr, text_color = color.white, bgcolor = bg, text_size = size.small)
+    table.cell(t, 3, row, str.tostring(s.netR, "#.##") + " R", text_color = color.white, bgcolor = bg, text_size = size.small)
+    table.cell(t, 4, row, str.tostring(s.netR * riskUsd, "#.##") + " $", text_color = color.white, bgcolor = bg, text_size = size.small)
+
+f_info(table t, int row, string txt) =>
+    table.cell(t, 0, row, txt, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.merge_cells(t, 0, row, 4, row)
+
+if barstate.islast
+    // Se recrea la tabla en cada actualización para no volver a fusionar celdas ya fusionadas.
+    table.delete(tbl)
+    tbl := table.new(posT, 5, 12, bgcolor = color.new(color.black, 20), border_color = color.new(color.gray, 60), border_width = 1)
+    modeHdr = modeIn == "Auto" ? modeName + " (Auto)" : modeName
+    table.cell(tbl, 0, 0, str.format("EMA Banda v3 | {0} | Sesión: {1}", modeHdr, f_session(timenow)), text_color = color.white,
+         bgcolor = useTrend ? color.new(color.blue, 40) : color.new(color.purple, 40), text_size = size.small)
+    table.merge_cells(tbl, 0, 0, 4, 0)
+
+    hdrs = array.from("Periodo", "L/S", "Acierto", "Neto R", "Neto $")
+    for i = 0 to 4
+        table.cell(tbl, i, 1, hdrs.get(i), text_color = color.silver, text_size = size.small)
+
+    row = 2
+    f_row(tbl, row, "Hoy", stToday)
+    row += 1
+    f_row(tbl, row, "Histórico", stAll)
+    row += 1
+    if dateMode != "Ninguno"
+        dName = dateMode == "Fecha" ? str.format_time(dateFrom, "dd/MM/yyyy", tz) : str.format_time(dateFrom, "dd/MM", tz) + "–" + str.format_time(dateTo, "dd/MM/yy", tz)
+        f_row(tbl, row, dName, stDate)
+        row += 1
+
+    f_info(tbl, row, str.format("Capital: {0} $ | Riesgo: {1}% ({2} $/R) | RR 1:{3}", str.tostring(capital, "#.##"), str.tostring(riskPct, "#.##"), str.tostring(riskUsd, "#.##"), str.tostring(rr, "#.##")))
+    row += 1
+    f_info(tbl, row, str.format("Comisiones: entrada {0}% · salida {1}%{2}", str.tostring(feeInPct, "#.###"), str.tostring(feeOutPct, "#.###"), useFeeF ? str.format(" · máx {0} R", str.tostring(maxFeeR, "#.##")) : ""))
+    row += 1
+    midnight = timestamp(tz, year(timenow, tz), month(timenow, tz), dayofmonth(timenow, tz), 0, 0) + 86400000
+    f_info(tbl, row, "Reinicio de «Hoy» en: " + f_dur(midnight - timenow))
+    row += 1
+    openTxt = na(cur) ? "Operación abierta: ninguna" : str.format("Abierta: {0} @ {1} | TP {2} | SL {3} | {4}", cur.dir == 1 ? "LONG" : "SHORT",
+         str.tostring(cur.entry, format.mintick), str.tostring(cur.tp, format.mintick), str.tostring(cur.sl, format.mintick), cur.mode)
+    f_info(tbl, row, openTxt)
