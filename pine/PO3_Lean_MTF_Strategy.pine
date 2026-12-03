@@ -2,7 +2,7 @@
 // Lean backtest version of FM_MTF_HTF.pine (no drawings): C2 -> CISD -> T-Spot on the chart fractal,
 // optional higher-fractal context, New York time window, weekday and news filters.
 // Mirrors backtest/fm_engine.py + backtest/scalp.py so TradingView results can be checked against them.
-strategy("PO3 Lean MTF", overlay = true, initial_capital = 10000, pyramiding = 0, commission_type = strategy.commission.percent, commission_value = 0.035, slippage = 0, process_orders_on_close = false, max_bars_back = 500)
+strategy("PO3 Lean MTF", overlay = true, initial_capital = 10000, pyramiding = 0, commission_type = strategy.commission.percent, commission_value = 0.035, slippage = 0, process_orders_on_close = false, max_bars_back = 500, margin_long = 10, margin_short = 10)
 
 grpM     = 'Model (chart = LTF)'
 htfTf    = input.timeframe('15', 'Model HTF', group = grpM)
