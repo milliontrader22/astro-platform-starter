@@ -79,3 +79,16 @@ R normalised by total risk (all entries filled and stopped = -1R). 11,520 varian
   context, T-Spot Edge C3, NY, L3c martingale, TP E1+0.5r0) is 0.9 trades/weekday, 86% win,
   -0.011R/trade; 1 of 5 years positive.
 * Martingale vs equal sizing changes little; it raises the win rate slightly and deepens the losers.
+
+## Round 6 — TradingView strategy + high-frequency multi-fractal search (>= 5 trades/weekday)
+
+- `pine/PO3_Lean_MTF_Strategy.pine`: lean strategy (no drawings) mirroring the Python engine, saved in
+  TradingView as "PO3 Lean MTF". Margin Long/Short must be 10 (10x); at TradingView's default 100% every
+  order above 1x is rejected and the strategy barely trades.
+  TradingView check (BTCUSDT 5m, 15m model, no filters, last ~2.5 months): 456 trades (~6/day), -81% after fees.
+- `hf_search.py`: 5m->15m, 5m->30m and 5m->1H models combined as one portfolio; 360 parameter sets per
+  model x context (none / 15m-4H / 1H-1D) x window x news = 31,048 variants, weekdays only.
+  - 2,957 variants reach >= 5 trades per weekday; **0** are positive in both 2022-24 and 2025-26, 0 positive every year.
+  - Best at ~5.9/weekday (T-Spot Deep, C4, 0.75R, min stop 0.5%): -0.057R/trade net; +0.013R with zero fees.
+    Fees cost ~0.07R per trade, about 5x the model's raw edge.
+  - The higher-fractal context filter never made the top of the list.
