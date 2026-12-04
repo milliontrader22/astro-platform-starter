@@ -22,7 +22,7 @@ Objetivo pedido: estrategia rentable **después de comisiones** con **≥ 5 oper
 | Comisiones taker | 366.226 | **0** | **0** |
 | Comisiones maker | 351.296 | 248 | 104 |
 | Maker + filtros de sesión | — | ninguna sesión mejora operar 24/7 | — |
-| Maker + sesiones + noticias ±60 min | 251.278 | 50 (todas 24/7 o laborables, ETH/SOL 1m) | 50, con profit factor ≈ 1,01–1,03 |
+| Maker + sesiones + noticias ±60 min | 242.732 | 50 (todas 24/7 o laborables, ETH/SOL 1m) | 50, con profit factor ≈ 1,01–1,03 |
 
 - Antes de comisiones la señal gana de media **0–2 pb por operación**; la comisión cuesta **5–10 pb**. Ninguna hora, día o sesión tiene una ventaja mayor que la comisión.
 - Mejor candidato (SOL 1m, EMA 50, filtro EMA 50 en 15m, TP 1%, SL 1,5%, entrada límite): +68% en selección, +10% en validación con mi motor, pero **t-stat ≈ 1,3** (no significativo tras probar millones de combinaciones) y se vuelve negativo con 3 pb de deslizamiento.
