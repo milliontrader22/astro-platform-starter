@@ -9,7 +9,7 @@ Objetivo pedido: estrategia rentable **después de comisiones** con **≥ 5 oper
 - Comisiones: taker 0,05% por lado; o maker 0,02% (entradas y TP con orden límite) + 0,05% en el stop.
 - El motor en Python se validó contra el backtester de TradingView (mismas operaciones, mismos precios).
 
-## Qué se probó (≈ 8,5 millones de backtests)
+## Qué se probó (≈ 13,5 millones de backtests)
 - Ichimoku estándar (9/26/52) y lento (20/60/120); EMA 9/26/50/100.
 - Filtros: cierre vs EMA, color de nube, pendiente de la EMA (3/5/10 velas), enfriamiento (0/5/15 velas).
 - Salidas: TP/SL en % (0,2–2%) y en múltiplos de ATR (TP 1–4, SL 0,5–3).
@@ -21,7 +21,8 @@ Objetivo pedido: estrategia rentable **después de comisiones** con **≥ 5 oper
 |---|---|---|---|
 | Comisiones taker | 366.226 | **0** | **0** |
 | Comisiones maker | 351.296 | 248 | 104 |
-| Maker + filtros de sesión | (ver nota) | ninguna sesión mejora operar 24/7 | — |
+| Maker + filtros de sesión | — | ninguna sesión mejora operar 24/7 | — |
+| Maker + sesiones + noticias ±60 min | 251.278 | 50 (todas 24/7 o laborables, ETH/SOL 1m) | 50, con profit factor ≈ 1,01–1,03 |
 
 - Antes de comisiones la señal gana de media **0–2 pb por operación**; la comisión cuesta **5–10 pb**. Ninguna hora, día o sesión tiene una ventaja mayor que la comisión.
 - Mejor candidato (SOL 1m, EMA 50, filtro EMA 50 en 15m, TP 1%, SL 1,5%, entrada límite): +68% en selección, +10% en validación con mi motor, pero **t-stat ≈ 1,3** (no significativo tras probar millones de combinaciones) y se vuelve negativo con 3 pb de deslizamiento.
